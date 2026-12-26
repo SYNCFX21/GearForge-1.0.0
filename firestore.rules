@@ -1,64 +1,124 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // Helper function to check if the user is signed in
     function isAuthenticated() {
       return request.auth != null;
     }
-    
+
+    // Role of the signed-in user, defaulting to least privilege
+    function myRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user');
+    }
+
     // Helper function to check if the user is an admin or super_admin
     function isAdmin() {
-      return isAuthenticated() && (
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'super_admin'
-      );
+      return isAuthenticated() && myRole() in ['admin', 'super_admin'];
     }
-    
+
+    function isSuperAdmin() {
+      return isAuthenticated() && myRole() == 'super_admin';
+    }
+
     // Helper function to check if the user is accessing their own document
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Fields that grant privileges or record moderation. Users can never set these on
+    // themselves. Keep in sync with PROTECTED_PROFILE_FIELDS in src/lib/firestore.ts.
+    function protectedFields() {
+      return ['role', 'isVip', 'vipTierName', 'vipExpiresAt', 'isTrialActive', 'trialEndsAt',
+              'hasPermanentAdFree', 'isMuted', 'mutedUntil', 'isSuspended', 'suspendedUntil',
+              'isBanned', 'banReason'];
+    }
+
+    // Fields changed by the current update
+    function changedFields() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function isShortString(value, maxLength) {
+      return value is string && value.size() <= maxLength;
     }
 
     match /users/{userId} {
       // Anyone signed in can read public profiles (email is in subcollection)
       allow read: if isAuthenticated();
 
-      // A user can create their own doc, but privileged fields must start at safe defaults
+      // A user can create their own doc, but privileged fields must start at safe defaults.
+      // super_admin is never allowed here: assign it by hand in the Firebase Console.
       allow create: if isOwner(userId) &&
-        request.resource.data.role in ['user', 'super_admin', null] &&
-        request.resource.data.isVip in [false, null] &&
-        request.resource.data.hasPermanentAdFree in [false, null] &&
-        request.resource.data.isMuted in [false, null];
+        request.resource.data.get('role', 'user') in ['user', null] &&
+        request.resource.data.get('isVip', false) in [false, null] &&
+        request.resource.data.get('hasPermanentAdFree', false) in [false, null] &&
+        request.resource.data.get('isMuted', false) in [false, null] &&
+        !request.resource.data.keys().hasAny([
+          'vipTierName', 'vipExpiresAt', 'isTrialActive', 'trialEndsAt', 'mutedUntil',
+          'isSuspended', 'suspendedUntil', 'isBanned', 'banReason'
+        ]);
 
       // A user can update their own doc, but MAY NOT change privileged fields themselves
-      allow update: if isOwner(userId) &&
-        request.resource.data.get('role', null) == resource.data.get('role', null) &&
-        request.resource.data.get('isVip', null) == resource.data.get('isVip', null) &&
-        request.resource.data.get('hasPermanentAdFree', null) == resource.data.get('hasPermanentAdFree', null) &&
-        request.resource.data.get('isMuted', null) == resource.data.get('isMuted', null) &&
-        request.resource.data.get('mutedUntil', null) == resource.data.get('mutedUntil', null);
+      allow update: if isOwner(userId) && !changedFields().hasAny(protectedFields());
 
-      // Admins can change anything, including privileged fields
-      allow update, delete: if isAdmin();
-      
+      // Super admins can change anything, including privileged fields
+      allow update, delete: if isSuperAdmin();
+
+      // Admins can only mute/unmute regular users
+      allow update: if isAdmin() &&
+        resource.data.get('role', 'user') in ['user', null] &&
+        changedFields().hasOnly(['isMuted', 'mutedUntil', 'updatedAt']);
+
+      // A user can delete their own account, unless they are under moderation
+      // (otherwise delete + re-create would wipe a ban or mute)
+      allow delete: if isOwner(userId) && (
+        resource == null || (
+          resource.data.get('isBanned', false) != true &&
+          resource.data.get('isSuspended', false) != true &&
+          resource.data.get('isMuted', false) != true
+        )
+      );
+
       match /private/{doc} {
-        allow read, write: if isOwner(userId) || isAdmin();
+        allow read: if isOwner(userId) || isAdmin();
+        allow write: if isOwner(userId);
       }
-      
+
       match /loadouts/{loadoutId} {
         // Anyone can read loadouts, but only owner/admin can write
         allow read: if isAuthenticated();
         allow write: if isOwner(userId) || isAdmin();
       }
     }
-    
+
     match /reports/{reportId} {
       allow read: if isAdmin();
-      allow create: if isAuthenticated();
+      // Reports must be filed under the reporter's own uid
+      allow create: if isAuthenticated() &&
+        request.resource.data.get('reporterUid', null) == request.auth.uid &&
+        request.resource.data.get('status', null) == 'pending' &&
+        isShortString(request.resource.data.get('reason', null), 5000) &&
+        isShortString(request.resource.data.get('reportedContent', null), 10000) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'reporterUid', 'reporterName', 'reportedItemId', 'reportedItemType',
+          'reportedContent', 'reportedUser', 'reason', 'createdAt', 'status'
+        ]);
       allow update, delete: if isAdmin();
     }
-    
+
+    match /bug_reports/{reportId} {
+      allow read: if isAdmin();
+      allow create: if isAuthenticated() &&
+        request.resource.data.get('userId', null) == request.auth.uid &&
+        request.resource.data.get('status', null) == 'open' &&
+        isShortString(request.resource.data.get('description', null), 5000) &&
+        request.resource.data.keys().hasOnly([
+          'id', 'userId', 'userEmail', 'userName', 'description', 'status', 'createdAt'
+        ]);
+      allow update, delete: if isAdmin();
+    }
+
     match /{document=**} {
       allow read, write: if false; // Default deny for everything else
     }

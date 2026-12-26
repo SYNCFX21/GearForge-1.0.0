@@ -1,5 +1,5 @@
 import { db, auth } from './firebase';
-import { collection, doc, setDoc, getDocs, query, deleteDoc, orderBy } from 'firebase/firestore';
+import { collection, doc, setDoc, getDocs, query, deleteDoc, orderBy, deleteField, writeBatch } from 'firebase/firestore';
 import { SavedLoadout, UserProfile, Report, BugReport } from '../types';
 
 export enum OperationType {
@@ -43,6 +43,26 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 }
 
 /**
+ * Fields that grant privileges or record moderation. Only admins may change them, so profile
+ * saves never send them. Keep in sync with protectedFields() in firestore.rules.
+ */
+const PROTECTED_PROFILE_FIELDS = [
+  'role',
+  'isVip',
+  'vipTierName',
+  'vipExpiresAt',
+  'isTrialActive',
+  'trialEndsAt',
+  'hasPermanentAdFree',
+  'isMuted',
+  'mutedUntil',
+  'isSuspended',
+  'suspendedUntil',
+  'isBanned',
+  'banReason',
+] as const;
+
+/**
  * Creates or updates a user profile document in Firestore (`users/{userId}`).
  * Also handles private contact email separation in `users/{userId}/private/contact`.
  * 
@@ -63,12 +83,6 @@ export const saveUserProfileToGearForgeDB = async (userId: string, profile: User
     const existingSnap = await getDoc(userRef);
     const isNewUser = !existingSnap.exists();
     
-    let roleToSave = profile.role;
-    
-    if (!roleToSave && isNewUser) {
-      roleToSave = 'user';
-    }
-
     const { email, ...publicProfile } = profile;
     const dataToSave: any = {
       ...publicProfile,
@@ -76,23 +90,18 @@ export const saveUserProfileToGearForgeDB = async (userId: string, profile: User
       updatedAt: new Date().toISOString()
     };
     
-    if (roleToSave) {
-      dataToSave.role = roleToSave;
-    }
-    
-    // Ensure new users get default fields to satisfy Firestore create rules
+    // Never send privileged fields from the client: the update rule rejects changes to them
+    PROTECTED_PROFILE_FIELDS.forEach((field) => delete dataToSave[field]);
+
     if (isNewUser) {
-      dataToSave.role = dataToSave.role || 'user';
-      dataToSave.isVip = dataToSave.isVip ?? false;
-      dataToSave.hasPermanentAdFree = dataToSave.hasPermanentAdFree ?? false;
-      dataToSave.isMuted = dataToSave.isMuted ?? false;
+      // New accounts always start with the least privilege
+      dataToSave.role = 'user';
+      dataToSave.isVip = false;
+      dataToSave.hasPermanentAdFree = false;
+      dataToSave.isMuted = false;
     } else {
-      // Don't overwrite privileged fields for existing users to prevent update rule denial
-      delete dataToSave.role;
-      delete dataToSave.isVip;
-      delete dataToSave.hasPermanentAdFree;
-      delete dataToSave.isMuted;
-      delete dataToSave.mutedUntil;
+      // Older profiles stored the email in this publicly readable document
+      dataToSave.email = deleteField();
     }
 
     await setDoc(userRef, dataToSave, { merge: true });
@@ -154,7 +163,8 @@ export const getAllUsersFromFirestore = async (): Promise<UserProfile[]> => {
 };
 
 /**
- * Updates specific fields on an existing user document.
+ * Updates specific fields on an existing user document. A field set to `undefined` is removed.
+ * Throws if the write fails, so callers can report it.
  * 
  * @param userId - Target user ID
  * @param updates - Partial object of updated user properties
@@ -165,12 +175,17 @@ export const getAllUsersFromFirestore = async (): Promise<UserProfile[]> => {
 export const updateUserInFirestore = async (userId: string, updates: Partial<UserProfile>) => {
   try {
     const userRef = doc(db, 'users', userId);
+    // Firestore rejects undefined values, so translate them into field removals
+    const changes = Object.fromEntries(
+      Object.entries(updates).map(([field, value]) => [field, value === undefined ? deleteField() : value])
+    );
     await setDoc(userRef, {
-      ...updates,
+      ...changes,
       updatedAt: new Date().toISOString()
     }, { merge: true });
   } catch (error) {
     console.warn('GearForgeDB user update notice:', error);
+    throw error;
   }
 };
 
@@ -190,6 +205,7 @@ export const saveLoadoutToFirestore = async (userId: string, loadout: SavedLoado
     await setDoc(loadoutRef, loadout);
   } catch (error) {
     console.warn('GearForgeDB loadout save notice:', error);
+    throw error;
   }
 };
 
@@ -234,11 +250,13 @@ export const deleteLoadoutFromFirestore = async (userId: string, loadoutId: stri
     await deleteDoc(loadoutRef);
   } catch (error) {
     console.warn('GearForgeDB loadout delete notice:', error);
+    throw error;
   }
 };
 
 /**
- * Deletes a user profile and cascades deletion to all their saved loadouts.
+ * Deletes a user profile, their private contact record and all their saved loadouts.
+ * Throws if anything could not be deleted.
  * 
  * @param userId - User ID to delete
  * 
@@ -249,17 +267,26 @@ export const deleteLoadoutFromFirestore = async (userId: string, loadoutId: stri
 export const deleteUserProfileFromGearForgeDB = async (userId: string) => {
   const path = `users/${userId}`;
   try {
-    // Delete loadouts subcollection items
-    const q = query(collection(db, 'users', userId, 'loadouts'));
-    const snapshot = await getDocs(q);
-    const deletePromises = snapshot.docs.map(docSnap => deleteDoc(docSnap.ref));
-    await Promise.all(deletePromises);
+    const snapshot = await getDocs(collection(db, 'users', userId, 'loadouts'));
+    const refs = snapshot.docs.map(docSnap => docSnap.ref);
 
-    // Delete root user doc
-    const userRef = doc(db, 'users', userId);
-    await deleteDoc(userRef);
+    // A batch holds at most 500 writes, so clear any excess loadouts first
+    const BATCH_SIZE = 400;
+    while (refs.length > BATCH_SIZE) {
+      const batch = writeBatch(db);
+      refs.splice(0, BATCH_SIZE).forEach(ref => batch.delete(ref));
+      await batch.commit();
+    }
+
+    // The rest goes in one atomic batch, so a refused deletion leaves the account intact
+    const batch = writeBatch(db);
+    refs.forEach(ref => batch.delete(ref));
+    batch.delete(doc(db, 'users', userId, 'private', 'contact'));
+    batch.delete(doc(db, 'users', userId));
+    await batch.commit();
   } catch (error) {
-    console.warn('GearForgeDB user deletion warning (offline or non-critical):', error);
+    console.error('GearForgeDB user deletion failed:', error);
+    throw error;
   }
 };
 
@@ -278,6 +305,7 @@ export const submitReportToFirestore = async (report: Report) => {
     await setDoc(reportRef, report);
   } catch (error) {
     console.warn('GearForgeDB submit report notice:', error);
+    throw error;
   }
 };
 
@@ -378,5 +406,6 @@ export const updateReportStatusInFirestore = async (reportId: string, status: Re
     await setDoc(reportRef, { status }, { merge: true });
   } catch (error) {
     console.warn('GearForgeDB update report status notice:', error);
+    throw error;
   }
 };

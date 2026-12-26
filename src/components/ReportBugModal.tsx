@@ -117,6 +117,7 @@ export default function ReportBugModal({ isOpen, onClose, user }: ReportBugModal
                     Describe the Issue
                   </label>
                   <textarea
+                    maxLength={5000}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="What were you doing when the issue occurred? What did you expect to happen?"

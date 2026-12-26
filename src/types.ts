@@ -121,21 +121,57 @@ export interface AICustomPlannerRequest {
   playstyle: string;
 }
 
-export interface AICustomPlannerResponse {
-  loadoutName: string;
+/** Fields the backend adds to every AI result. */
+export interface AIResultPricing {
+  /** Added up by the backend from the item prices */
   totalCostPhp: number;
+  isOverBudget: boolean;
+  /** When live store prices were last collected, or null if none were available */
+  pricesUpdatedAt: string | null;
+  /** The user's remaining AI requests for today */
+  quota: { remaining: number; limit: number };
+}
+
+export interface AIItemPricing {
+  pricePhp: number;
+  /** True for a real store price, false for an AI estimate */
+  isLivePrice: boolean;
+  productLink?: { storeName: string; url: string };
+}
+
+export interface TrackedProduct {
+  id: string;
+  category: CategoryType | PCPartCategory;
+  brand: string;
+  name: string;
+  pricePhp: number;
+  url: string;
+  firstSeen: string;
+  lastSeen: string;
+  /** One [YYYY-MM-DD, price] entry per price change, oldest first */
+  history: [string, number][];
+}
+
+export interface PriceData {
+  updatedAt: string;
+  day: string;
+  store: string;
+  products: TrackedProduct[];
+}
+
+export interface AICustomPlannerResponse extends AIResultPricing {
+  loadoutName: string;
   rationale: string;
-  items: {
+  items: (AIItemPricing & {
     category: CategoryType;
     name: string;
     brand: string;
-    pricePhp: number;
     description: string;
     storeSearchLinks: {
       storeName: string;
       url: string;
     }[];
-  }[];
+  })[];
 }
 
 export type PCPartCategory = 'cpu' | 'motherboard' | 'gpu' | 'ram' | 'storage' | 'case' | 'psu' | 'cooler';
@@ -146,20 +182,18 @@ export interface AIPCBuildRequest {
   resolution: string; // e.g. 1080p, 1440p, 4K
 }
 
-export interface AIPCBuildResponse {
+export interface AIPCBuildResponse extends AIResultPricing {
   buildName: string;
-  totalCostPhp: number;
   rationale: string;
   estimatedFps1080p?: string;
-  parts: {
+  parts: (AIItemPricing & {
     category: PCPartCategory;
     name: string;
     brand: string;
-    pricePhp: number;
     description: string;
     storeSearchLinks: {
       storeName: string;
       url: string;
     }[];
-  }[];
+  })[];
 }

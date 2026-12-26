@@ -185,7 +185,11 @@ export default function App() {
               photoURL: firebaseUser.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${firebaseUser.uid}`,
               providerId: 'firebase',
               registeredAt: firebaseUser.metadata.creationTime ? new Date(firebaseUser.metadata.creationTime).toLocaleDateString('en-PH') : new Date().toLocaleDateString('en-PH'),
-              isVip: false, // Default to false, will be overwritten by Firestore
+              // Least-privileged defaults, will be overwritten by Firestore
+              role: 'user',
+              isVip: false,
+              hasPermanentAdFree: false,
+              isMuted: false,
               vipTierName: undefined
             };
 
@@ -207,19 +211,6 @@ export default function App() {
               } catch (e) {
                 // ignore
               }
-            }
-
-            if (loggedUser.email && loggedUser.email.toLowerCase() === 'aaronsalagubang21@gmail.com') {
-              loggedUser.role = 'super_admin';
-              loggedUser.displayName = 'Aaron Lanceta';
-              if (!fsProfile || fsProfile.role !== 'super_admin' || fsProfile.displayName !== 'Aaron Lanceta') {
-                const { saveUserProfileToGearForgeDB } = await import('./lib/firestore');
-                saveUserProfileToGearForgeDB(firebaseUser.uid, loggedUser).catch(console.warn);
-              }
-            } else if (loggedUser.role === 'super_admin') {
-              loggedUser.role = 'user';
-              const { saveUserProfileToGearForgeDB } = await import('./lib/firestore');
-              saveUserProfileToGearForgeDB(firebaseUser.uid, loggedUser).catch(console.warn);
             }
 
             setUser((prev) => {
@@ -278,17 +269,17 @@ export default function App() {
       notes: ''
     };
 
-    const updated = [newLoadout, ...savedLoadouts];
-    setSavedLoadouts(updated);
-
     if (user) {
       try {
         const { saveLoadoutToFirestore } = await import('./lib/firestore');
         await saveLoadoutToFirestore(user.uid, newLoadout);
       } catch (err) {
         console.error("Failed to save loadout to Firestore:", err);
+        triggerNotification(`Could not save loadout "${name}". Please try again.`);
+        return;
       }
     }
+    setSavedLoadouts(prev => [newLoadout, ...prev]);
     triggerNotification(`Successfully saved loadout: "${name}"!`);
   };
 
@@ -298,17 +289,17 @@ export default function App() {
    * @param id - Saved loadout ID
    */
   const handleDeleteLoadout = async (id: string) => {
-    const updated = savedLoadouts.filter(l => l.id !== id);
-    setSavedLoadouts(updated);
-
     if (user) {
       try {
         const { deleteLoadoutFromFirestore } = await import('./lib/firestore');
         await deleteLoadoutFromFirestore(user.uid, id);
       } catch (err) {
         console.error("Failed to delete loadout from Firestore:", err);
+        triggerNotification("Could not delete the loadout. Please try again.");
+        return;
       }
     }
+    setSavedLoadouts(prev => prev.filter(l => l.id !== id));
     triggerNotification("Loadout deleted.");
   };
 
@@ -338,29 +329,43 @@ export default function App() {
     if (!user) return;
     setIsDeletingAccount(true);
     try {
+      const { auth } = await import('./lib/firebase');
+      const firebaseUser = auth.currentUser;
+      if (!firebaseUser) {
+        throw new Error('Your session has expired. Please sign in again.');
+      }
+
+      // Firebase only deletes logins that signed in within the last 5 minutes. Check this before
+      // erasing any data, so we never leave a half-deleted account behind.
+      const { authTime } = await firebaseUser.getIdTokenResult();
+      if (Date.now() - new Date(authTime).getTime() > 4 * 60 * 1000) {
+        throw new Error('For your security, please sign out, sign in again, and then delete your account right away.');
+      }
+
       // 1. Delete Firestore user record and subcollections
       const { deleteUserProfileFromGearForgeDB } = await import('./lib/firestore');
       await deleteUserProfileFromGearForgeDB(user.uid);
 
-      // 2. Delete Firebase Auth user if present
-      const { auth } = await import('./lib/firebase');
-      if (auth.currentUser) {
-        await auth.currentUser.delete().catch((e) => {
-          console.warn("Firebase Auth deletion warning:", e);
-        });
-      }
-    } catch (e) {
-      console.error("Account deletion error:", e);
-    } finally {
+      // 2. Delete the Firebase Auth login
+      await firebaseUser.delete();
+
       // 3. Clear local storage records
       localStorage.removeItem('ph_gamer_user');
       if (user.email) {
         localStorage.removeItem(`gf_user_${user.email.toLowerCase().trim()}`);
       }
       setUser(null);
+      triggerNotification("🗑️ Your account and all associated data have been permanently deleted.");
+    } catch (e: any) {
+      console.error("Account deletion error:", e);
+      triggerNotification(
+        e?.code === 'permission-denied'
+          ? 'Accounts under moderation cannot be deleted. Please contact an admin.'
+          : `Account not fully deleted: ${e?.message || 'Unknown error'}`
+      );
+    } finally {
       setIsDeletingAccount(false);
       setIsDeleteModalOpen(false);
-      triggerNotification("🗑️ Your account and all associated data have been permanently deleted.");
     }
   };
 
@@ -489,7 +494,7 @@ export default function App() {
     new Date(user.trialEndsAt).getTime() < Date.now()
   );
 
-  const isSuperAdmin = user?.role === 'super_admin' || user?.email?.toLowerCase().trim() === 'aaronsalagubang21@gmail.com';
+  const isSuperAdmin = user.role === 'super_admin';
   const hasActiveVip = Boolean((user.isVip && (!user.isTrialActive || !isTrialExpired)) || isSuperAdmin || user.role === 'admin');
   const hasAdFree = Boolean(user.hasPermanentAdFree || hasActiveVip || isSuperAdmin || user.role === 'admin');
 
@@ -932,7 +937,7 @@ export default function App() {
                       { id: 'preset', icon: Sliders, label: 'Gear Configurator', desc: 'Custom budget tuning & brand swapping', isVipFeature: false },
                       { id: 'pcbuild', icon: Monitor, label: 'AI PC Builder', desc: 'Custom AI-recommended PC parts build', isVipFeature: false },
                       { id: 'builder', icon: Cpu, label: 'AI FPS Builder', desc: 'Predict gaming FPS & hardware bottlenecks', isVipFeature: true },
-                      { id: 'price', icon: TrendingDown, label: 'Price Trend History', desc: '6-month price graph & buy indicators', isVipFeature: true },
+                      { id: 'price', icon: TrendingDown, label: 'Price Trend History', desc: 'Tracked store prices & changes', isVipFeature: true },
                       { id: 'forum', icon: MessageSquare, label: 'Item Review Forum', desc: 'Community ratings & reviews', isVipFeature: false },
                       { id: 'ai', icon: Sparkles, label: '24/7 AI Concierge', desc: 'Personal hardware build consultant', isVipFeature: true },
                       { id: 'catalog', icon: Layers, label: 'Full Gear Catalog', desc: '33+ PH gaming mice, keyboards & headsets', isVipFeature: false },
@@ -1221,7 +1226,7 @@ export default function App() {
                           { id: 'preset', icon: Sliders, label: 'Gear Configurator', desc: 'Custom loadouts & budget balancing', isVipFeature: false },
                           { id: 'pcbuild', icon: Monitor, label: 'AI PC Builder', desc: 'Custom PC Parts list by AI', isVipFeature: false },
                           { id: 'builder', icon: Cpu, label: 'AI FPS Builder', desc: 'Hardware bottlenecks & FPS predictor', isVipFeature: true },
-                          { id: 'price', icon: TrendingDown, label: 'Price History Graphs', desc: '6-month market price trends', isVipFeature: true },
+                          { id: 'price', icon: TrendingDown, label: 'Price History Graphs', desc: 'Tracked store prices & changes', isVipFeature: true },
                           { id: 'forum', icon: MessageSquare, label: 'Item Review Forum', desc: 'Community gear ratings & feedback', isVipFeature: false },
                           { id: 'ai', icon: Sparkles, label: '24/7 AI PC Consultant', desc: 'AI hardware builder assistant', isVipFeature: true },
                           { id: 'catalog', icon: Layers, label: 'PH Gear Catalog', desc: '33+ PH gaming mice, keyboards & headsets', isVipFeature: false },

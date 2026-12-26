@@ -302,7 +302,7 @@ export default function PremiumFeaturesProposal({ user, onUpdateUser, onNavigate
                 <div>
                   <span className="text-[10px] font-extrabold text-primary-300 uppercase tracking-wider block">Unlocked Perk</span>
                   <h3 className="text-xs font-bold text-white mt-0.5">Price Trends & Graphs</h3>
-                  <p className="text-[11px] text-zinc-400 mt-0.5">Historical PH price graphs & drop alerts.</p>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">Real PH store prices, tracked over time.</p>
                 </div>
               </div>
               <button

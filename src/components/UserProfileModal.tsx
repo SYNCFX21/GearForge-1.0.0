@@ -35,6 +35,7 @@ export default function UserProfileModal({ username, currentUser, onClose }: Use
   const [reportReason, setReportReason] = useState('');
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportSuccess, setReportSuccess] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
 
   useEffect(() => {
     const fetchUserData = async () => {
@@ -79,6 +80,7 @@ export default function UserProfileModal({ username, currentUser, onClose }: Use
     if (!currentUser || !reportReason.trim()) return;
     
     setIsSubmittingReport(true);
+    setReportError(null);
     
     const newReport: Report = {
       id: `rep-usr-${Date.now()}`,
@@ -93,9 +95,15 @@ export default function UserProfileModal({ username, currentUser, onClose }: Use
       status: 'pending'
     };
     
-    await submitReportToFirestore(newReport);
-    
-    setIsSubmittingReport(false);
+    try {
+      await submitReportToFirestore(newReport);
+    } catch {
+      setReportError('Could not submit your report. Please try again.');
+      return;
+    } finally {
+      setIsSubmittingReport(false);
+    }
+
     setShowReportForm(false);
     setReportReason('');
     setReportSuccess(true);
@@ -107,11 +115,12 @@ export default function UserProfileModal({ username, currentUser, onClose }: Use
     const confirmDelete = window.confirm("Are you sure you want to delete this build?");
     if (!confirmDelete) return;
     
-    // Optimistic UI update
-    setUserLoadouts(prev => prev.filter(l => l.id !== loadoutId));
-    
-    // Backend deletion
-    await deleteLoadoutFromFirestore(profileUser.uid, loadoutId);
+    try {
+      await deleteLoadoutFromFirestore(profileUser.uid, loadoutId);
+      setUserLoadouts(prev => prev.filter(l => l.id !== loadoutId));
+    } catch {
+      window.alert('Could not delete this build. Please try again.');
+    }
   };
 
   return (
@@ -265,11 +274,13 @@ export default function UserProfileModal({ username, currentUser, onClose }: Use
                 <textarea
                   required
                   rows={4}
+                  maxLength={5000}
                   placeholder="E.g. Harassment, spam, toxic behavior, etc."
                   value={reportReason}
                   onChange={(e) => setReportReason(e.target.value)}
                   className="w-full bg-[var(--app-bg)]/50 border border-white/10 rounded-xl p-3 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-primary-500/50 resize-none"
                 />
+                {reportError && <p role="alert" className="text-xs font-bold text-red-400">{reportError}</p>}
                 <div className="flex justify-end gap-3">
                   <button
                     type="button"

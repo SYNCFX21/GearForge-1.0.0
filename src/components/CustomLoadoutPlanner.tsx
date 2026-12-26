@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { CategoryType, AICustomPlannerResponse, Accessory } from '../types';
+import { postToAi } from '../lib/api';
+import { AiPricingNotice, PriceLabel, ProductLink } from './AiPricing';
 import { ACCESSORY_CATALOG } from '../data/accessories';
 import { getReviewsForAccessory } from '../data/reviews';
 import { Sparkles, Brain, DollarSign, HelpCircle, ArrowRight, Star, ExternalLink, RefreshCw, AlertTriangle, ShieldCheck } from 'lucide-react';
@@ -25,7 +27,6 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
   const [playstyle, setPlaystyle] = useState<string>('Competitive FPS (Valorant)');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [isApiKeyMissing, setIsApiKeyMissing] = useState<boolean>(false);
   const [aiResult, setAiResult] = useState<AICustomPlannerResponse | null>(null);
 
   const categories: { label: string; value: CategoryType }[] = [
@@ -58,36 +59,19 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
 
     setIsLoading(true);
     setError(null);
-    setIsApiKeyMissing(false);
 
     try {
-      const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-      const response = await fetch(`${API_BASE}/api/gemini/suggest-accessories`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          budget,
-          preferences,
-          requiredCategories,
-          playstyle
-        })
+      const data = await postToAi<AICustomPlannerResponse>('/api/gemini/suggest-accessories', {
+        budget,
+        preferences,
+        requiredCategories,
+        playstyle
       });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to retrieve custom AI recommendations.");
-      }
 
       setAiResult(data);
     } catch (err: any) {
       console.error(err);
       setError(err.message || "Something went wrong. Please check your internet connection.");
-      if (err.message?.includes("GEMINI_API_KEY") || err.message?.includes("key") || err.message?.includes("API key")) {
-        setIsApiKeyMissing(true);
-      }
     } finally {
       setIsLoading(false);
     }
@@ -122,7 +106,7 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
       rating: 4.8,
       tier: 'midrange' as const,
       isWireless: item.description.toLowerCase().includes('wireless'),
-      links: item.storeSearchLinks.map(l => ({
+      links: [...(item.productLink ? [item.productLink] : []), ...item.storeSearchLinks].map(l => ({
         storeName: l.storeName as any,
         url: l.url
       }))
@@ -181,6 +165,7 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
             <label htmlFor="ai-preferences" className="text-[10px] font-bold text-predator-cyan/85 uppercase tracking-widest block font-mono">Specific Design Preferences (Optional)</label>
             <textarea
               id="ai-preferences"
+              maxLength={1000}
               value={preferences}
               onChange={(e) => setPreferences(e.target.value)}
               placeholder="e.g. White-themed accessories only, silent linear switches, or ultra-lightweight wireless mouse focus."
@@ -273,14 +258,6 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
                   <p className="text-xs text-zinc-300 leading-relaxed">
                     {error}
                   </p>
-                  {isApiKeyMissing && (
-                    <div className="mt-4 p-4 bg-[var(--app-bg)]/40 border border-white/5 text-xxs text-zinc-400 rounded-2xl space-y-2 text-left">
-                      <p className="font-bold text-white uppercase tracking-wider font-mono">💡 Action Required:</p>
-                      <p className="leading-relaxed">
-                        Please supply a valid Google Gemini API key by going to the **Secrets** or **Settings** panel on your AI Studio dashboard, and defining a key named <code className="bg-white/5 px-1.5 py-0.5 rounded text-predator-cyan font-mono">GEMINI_API_KEY</code>.
-                      </p>
-                    </div>
-                  )}
                 </div>
               </motion.div>
             )}
@@ -319,7 +296,7 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
                       <h3 className="text-xl font-extrabold text-white mt-1.5 uppercase font-display">{aiResult.loadoutName}</h3>
                     </div>
                     <div className="text-left sm:text-right shrink-0">
-                      <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Estimated Cost</span>
+                      <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Total Cost</span>
                       <p className="text-xl font-extrabold text-predator-cyan font-mono mt-0.5">{formatCurrency(aiResult.totalCostPhp)}</p>
                     </div>
                   </div>
@@ -327,6 +304,7 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
                   <p className="text-xs text-zinc-300 leading-relaxed italic bg-[var(--app-bg)]/40 p-4 rounded-2xl border border-white/5 font-sans">
                     "{aiResult.rationale}"
                   </p>
+                  <AiPricingNotice result={aiResult} />
 
                   <div className="flex justify-end pt-1">
                     <button
@@ -404,13 +382,14 @@ export default function CustomLoadoutPlanner({ onSaveLoadout }: CustomLoadoutPla
 
                         <div className="flex flex-col justify-between items-start md:items-end shrink-0 text-left md:text-right border-t md:border-t-0 pt-3 md:pt-0 border-white/8">
                           <div>
-                            <span className="text-[9px] text-zinc-500 font-bold uppercase tracking-widest font-mono block">Estimated Price</span>
+                            <PriceLabel item={item} />
                             <span className="text-base font-extrabold text-predator-cyan font-mono">{formatCurrency(item.pricePhp)}</span>
                           </div>
 
                           <div className="mt-4 space-y-1.5 w-full md:w-auto">
                             <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Buy on PH Stores:</span>
                             <div className="flex flex-wrap justify-start md:justify-end gap-1.5">
+                              <ProductLink item={item} />
                               {item.storeSearchLinks.map((store) => (
                                 <a
                                   key={store.storeName}

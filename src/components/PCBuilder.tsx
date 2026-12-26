@@ -3,6 +3,8 @@ import { Bot, Cpu, Monitor, Zap, Loader2, Sparkles, ExternalLink, ShieldCheck, D
 import { motion, AnimatePresence } from 'motion/react';
 import { QRCodeSVG } from 'qrcode.react';
 import { AIPCBuildRequest, AIPCBuildResponse, Accessory, CategoryType } from '../types';
+import { postToAi } from '../lib/api';
+import { AiPricingNotice, PriceLabel, ProductLink } from './AiPricing';
 
 interface PCBuilderProps {
   onSaveLoadout?: (name: string, budget: number, playstyle: string, items: Accessory[]) => void;
@@ -51,18 +53,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
         resolution
       };
 
-      const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-      const response = await fetch(`${API_BASE}/api/gemini/build-pc`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to generate PC build');
-      }
+      const data = await postToAi<AIPCBuildResponse>('/api/gemini/build-pc', requestBody);
 
       setAiResult(data);
     } catch (err: any) {
@@ -120,7 +111,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
       rating: 4.9,
       tier: 'premium' as const,
       isWireless: false,
-      links: part.storeSearchLinks.map(l => ({
+      links: [...(part.productLink ? [part.productLink] : []), ...part.storeSearchLinks].map(l => ({
         storeName: l.storeName as any,
         url: l.url
       }))
@@ -189,6 +180,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
                 Preferences (Optional)
               </label>
               <textarea
+                maxLength={1000}
                 value={preferences}
                 onChange={(e) => setPreferences(e.target.value)}
                 placeholder="e.g., 'RGB everything', 'Stealth black build', 'Intel/Nvidia only', 'Need Wi-Fi'"
@@ -254,7 +246,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
                 </div>
                 <div className="text-center space-y-1">
                   <h3 className="text-xl font-extrabold text-white animate-pulse">SariSariGamerPH is thinking...</h3>
-                  <p className="text-sm font-semibold text-primary-400">Canvassing prices in Gilmore & EasyPC...</p>
+                  <p className="text-sm font-semibold text-primary-400">Checking current store prices...</p>
                 </div>
               </motion.div>
             )}
@@ -291,7 +283,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
                       )}
                     </div>
                     <div className="text-left sm:text-right shrink-0">
-                      <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Estimated Cost</span>
+                      <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Total Cost</span>
                       <p className="text-xl font-extrabold text-primary-400 font-mono mt-0.5">{formatCurrency(aiResult.totalCostPhp)}</p>
                     </div>
                   </div>
@@ -299,6 +291,7 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
                   <p className="text-xs text-zinc-300 leading-relaxed italic bg-[var(--app-bg)]/40 p-4 rounded-2xl border border-white/5 font-sans">
                     "{aiResult.rationale}"
                   </p>
+                  <AiPricingNotice result={aiResult} />
                   
                   <div className="flex justify-end gap-3 pt-1">
                     <button
@@ -367,12 +360,13 @@ export default function PCBuilder({ onSaveLoadout }: PCBuilderProps) {
 
                         <div className="flex flex-col justify-between items-start md:items-end shrink-0 text-left md:text-right border-t md:border-t-0 pt-3 md:pt-0 border-white/8">
                           <div>
-                            <span className="text-[9px] text-zinc-500 font-bold uppercase tracking-widest font-mono block">Estimated Price</span>
+                            <PriceLabel item={part} />
                             <span className="text-base font-extrabold text-primary-400 font-mono">{formatCurrency(part.pricePhp)}</span>
                           </div>
                           <div className="mt-4 space-y-1.5 w-full md:w-auto">
                             <span className="text-[9px] font-bold text-zinc-400 uppercase tracking-widest font-mono block">Buy on PH Stores:</span>
                             <div className="flex flex-wrap justify-start md:justify-end gap-1.5">
+                              <ProductLink item={part} />
                               {part.storeSearchLinks.map((store) => (
                                 <a
                                   key={store.storeName}

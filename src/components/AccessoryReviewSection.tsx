@@ -41,6 +41,7 @@ export default function AccessoryReviewSection({ accessory, onReviewAdded, curre
   const [reportReason, setReportReason] = useState('');
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportSuccess, setReportSuccess] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [selectedProfileUser, setSelectedProfileUser] = useState<string | null>(null);
   const [reviewToDelete, setReviewToDelete] = useState<string | null>(null);
 
@@ -97,6 +98,7 @@ export default function AccessoryReviewSection({ accessory, onReviewAdded, curre
     if (!reportingReview || !currentUser || !reportReason.trim()) return;
     
     setIsSubmittingReport(true);
+    setReportError(null);
     
     const newReport: Report = {
       id: `rep-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
@@ -111,9 +113,15 @@ export default function AccessoryReviewSection({ accessory, onReviewAdded, curre
       status: 'pending'
     };
     
-    await submitReportToFirestore(newReport);
-    
-    setIsSubmittingReport(false);
+    try {
+      await submitReportToFirestore(newReport);
+    } catch {
+      setReportError('Could not submit your report. Please try again.');
+      return;
+    } finally {
+      setIsSubmittingReport(false);
+    }
+
     setReportingReview(null);
     setReportReason('');
     setReportSuccess(true);
@@ -431,11 +439,13 @@ export default function AccessoryReviewSection({ accessory, onReviewAdded, curre
                 autoFocus
                 required
                 rows={3}
+                maxLength={5000}
                 placeholder="Why is this review inappropriate? (e.g. spam, harassment, false information)"
                 value={reportReason}
                 onChange={(e) => setReportReason(e.target.value)}
                 className="w-full bg-[var(--app-bg)]/50 border border-white/10 rounded-xl p-3 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-primary-500/50 resize-none"
               />
+              {reportError && <p role="alert" className="text-xs font-bold text-red-400">{reportError}</p>}
               <div className="flex justify-end gap-3">
                 <button
                   type="button"

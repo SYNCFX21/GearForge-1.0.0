@@ -100,21 +100,8 @@ export default function AuthGate({ onLoginSuccess }: AuthGateProps) {
 
     try {
       if (isLoginMode) {
-        // Try Firebase sign-in
-        let userCredential;
-        try {
-          userCredential = await signInWithEmailAndPassword(auth, email, password);
-        } catch (firebaseErr: any) {
-          // Fallback check for local GearForgeDB account
-          const stored = localStorage.getItem(`gf_user_${email.toLowerCase().trim()}`);
-          if (stored) {
-            const parsed = JSON.parse(stored);
-            localStorage.setItem('ph_gamer_user', JSON.stringify(parsed));
-            onLoginSuccess(parsed);
-            return;
-          }
-          throw firebaseErr;
-        }
+        // Firebase is the only authority on passwords: never fall back to a cached local profile
+        const userCredential = await signInWithEmailAndPassword(auth, email, password);
 
         let loggedUser: UserProfile = {
           uid: userCredential.user.uid,
@@ -123,7 +110,10 @@ export default function AuthGate({ onLoginSuccess }: AuthGateProps) {
           photoURL: userCredential.user.photoURL || `https://api.dicebear.com/7.x/bottts/svg?seed=${userCredential.user.uid}`,
           providerId: 'password',
           registeredAt: userCredential.user.metadata.creationTime ? new Date(userCredential.user.metadata.creationTime).toLocaleDateString('en-PH') : new Date().toLocaleDateString('en-PH'),
-          
+          role: 'user',
+          isVip: false,
+          hasPermanentAdFree: false,
+          isMuted: false,
         };
 
         const fsProfile = await getUserProfileFromFirestore(loggedUser.uid);

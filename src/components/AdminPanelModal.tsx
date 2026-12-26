@@ -154,6 +154,8 @@ export default function AdminPanelModal({
   const [filterStatus, setFilterStatus] = useState<'all' | 'muted' | 'suspended' | 'banned'>('all');
   const [filterReportStatus, setFilterReportStatus] = useState<'all' | 'pending' | 'reviewed' | 'dismissed'>('pending');
 
+  const [actionError, setActionError] = useState<string | null>(null);
+
   // Selected user for action modals
   const [targetUser, setTargetUser] = useState<UserProfile | null>(null);
   const [showMuteModal, setShowMuteModal] = useState(false);
@@ -224,17 +226,33 @@ export default function AdminPanelModal({
 
   // Handle report status change
   const handleReportAction = async (reportId: string, newStatus: Report['status']) => {
-    await updateReportStatusInFirestore(reportId, newStatus);
+    setActionError(null);
+    try {
+      await updateReportStatusInFirestore(reportId, newStatus);
+    } catch {
+      setActionError('Could not update the report. No changes were made.');
+      return;
+    }
     setReports(prev => prev.map(r => r.id === reportId ? { ...r, status: newStatus } : r));
   };
 
-  // Persist single updated user to Firestore and update local state
+  // Persist a user's changed fields to Firestore, then update local state
   const saveUpdatedUser = async (updatedUser: UserProfile) => {
-    const updatedList = users.map(u => u.uid === updatedUser.uid ? updatedUser : u);
-    setUsers(updatedList);
-    
-    // Persist to Firestore
-    await updateUserInFirestore(updatedUser.uid, updatedUser);
+    const original = users.find(u => u.uid === updatedUser.uid);
+    // Send only what changed: Firestore rules limit which fields an admin may touch, and the
+    // full object can hold private data (email) that must not reach the public document
+    const changes = Object.fromEntries(
+      Object.entries(updatedUser).filter(([field, value]) => value !== original?.[field as keyof UserProfile])
+    ) as Partial<UserProfile>;
+
+    setActionError(null);
+    try {
+      await updateUserInFirestore(updatedUser.uid, changes);
+    } catch {
+      setActionError(`Could not update ${updatedUser.displayName}. No changes were made.`);
+      return;
+    }
+    setUsers(prev => prev.map(u => u.uid === updatedUser.uid ? updatedUser : u));
 
     // If current logged-in user was modified, trigger state sync
     if (updatedUser.uid === currentUser.uid && onUpdateCurrentUser) {
@@ -515,6 +533,11 @@ export default function AdminPanelModal({
 
         {/* Scrollable Body Content */}
         <div className="p-5 sm:p-6 space-y-6 overflow-y-auto flex-1">
+          {actionError && (
+            <div role="alert" className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-xs font-bold">
+              {actionError}
+            </div>
+          )}
           {activeTab === 'users' ? (
             <>
               {/* SECTION 1: USER REGISTRATION STATS & ANALYTICS */}
@@ -753,8 +776,8 @@ export default function AdminPanelModal({
 
                           {!isSelf && (
                             <>
-                              {/* 1. MUTE BUTTON (Admin & Super Admin) */}
-                              {u.isMuted ? (
+                              {/* 1. MUTE BUTTON (Super Admin; Admins for regular users only) */}
+                              {!isSuperAdmin && uRole !== 'user' ? null : u.isMuted ? (
                                 <button
                                   onClick={() => handleUnmute(u)}
                                   className="px-3 py-1.5 rounded-xl bg-primary-500/20 hover:bg-primary-500/30 border border-primary-500/40 text-primary-300 text-xs font-extrabold transition cursor-pointer flex items-center gap-1"

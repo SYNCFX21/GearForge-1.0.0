@@ -1,10 +1,14 @@
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type, type GenerateContentConfig } from "@google/genai";
 import dotenv from "dotenv";
 import rateLimit from "express-rate-limit";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+import firebaseConfig from "./firebase-applet-config.json";
+import { AiLimitError, createAiQuota, readAiLimits } from "./server/aiQuota";
+import { applyLivePrice, describeOffers, getLivePrices, selectOffers } from "./server/livePrices";
 
 // Load environment variables from .env file
 dotenv.config();
@@ -12,10 +16,32 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
+app.disable("x-powered-by");
+
+// In production the app sits behind the host's proxy (e.g. Render). Without this, every
+// visitor appears to share the proxy's IP and therefore one rate limit bucket.
+if (process.env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
+
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (process.env.NODE_ENV === "production") {
+    res.setHeader("X-Frame-Options", "DENY");
+  }
+  next();
+});
+
 // Enable Cross-Origin Resource Sharing (CORS)
-// Allows requests from deployed frontend (e.g. Vercel) and mobile clients (Capacitor/Android)
-app.use(cors({ origin: "*" })); // tighten to your actual domain(s) later
-app.use(express.json());
+// Set ALLOWED_ORIGINS (comma separated) to restrict browsers to your own domains. Include
+// https://localhost for the Capacitor Android app. AI endpoints require a sign-in token either way.
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : "*" }));
+app.use(express.json({ limit: "16kb" }));
 
 // Singleton instance for Gemini AI client
 let aiClient: GoogleGenAI | null = null;
@@ -100,25 +126,132 @@ app.get("/api/health", (req, res) => {
 });
 
 /**
+ * Coarse per-IP limiter that runs before token verification, so unauthenticated floods are
+ * cut off cheaply. Looser than the per-user limit because many users can share one IP.
+ */
+const ipLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests, please try again later." },
+});
+
+// Google's public keys for Firebase ID tokens (cached and refreshed by jose)
+const firebaseKeys = createRemoteJWKSet(
+  new URL("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com")
+);
+
+/**
+ * Requires a valid Firebase ID token (`Authorization: Bearer <token>`), so only signed-in
+ * GearForge users can spend the paid Gemini quota.
+ */
+async function requireUser(req: Request, res: Response, next: NextFunction) {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+  if (!token) {
+    return res.status(401).json({ error: "Please sign in to use AI recommendations." });
+  }
+
+  try {
+    const { payload } = await jwtVerify(token, firebaseKeys, {
+      algorithms: ["RS256"],
+      issuer: `https://securetoken.google.com/${firebaseConfig.projectId}`,
+      audience: firebaseConfig.projectId,
+    });
+    if (!payload.sub) throw new Error("Token has no subject.");
+    res.locals.uid = payload.sub;
+  } catch (error) {
+    console.warn("Rejected AI request token:", error instanceof Error ? error.message : error);
+    return res.status(401).json({ error: "Your session has expired. Please sign in again." });
+  }
+  next();
+}
+
+/**
  * Rate Limiter Middleware for Gemini AI endpoints.
- * Restricts each IP to 20 AI generation requests per 15-minute window to avoid API quota exhaustion.
+ * Restricts each signed-in user to 20 AI generation requests per 15-minute window to avoid
+ * API quota exhaustion.
  * 
  * @whereUsed
  * - Applied globally to all `/api/gemini/*` routes.
  */
 const aiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 20,                  // limit each IP to 20 requests per window
+  max: 20,                  // limit each user to 20 requests per window
+  keyGenerator: (req, res) => res.locals.uid,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many requests, please try again later." },
 });
 
-app.use("/api/gemini", aiLimiter);
+app.use("/api/gemini", ipLimiter, requireUser, aiLimiter);
+
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
+const aiQuota = createAiQuota(readAiLimits(process.env));
+
+/**
+ * Calls Gemini for a JSON answer, within the usage limits in server/aiQuota.ts.
+ * 
+ * @throws {AiLimitError} If the user, the app, or Google's own quota is used up.
+ */
+async function generateJson(uid: string, contents: string, config: GenerateContentConfig) {
+  const ai = getGeminiClient();
+  const quota = aiQuota.take(uid);
+  try {
+    const response = await ai.models.generateContent({ model: GEMINI_MODEL, contents, config });
+    if (!response.text) {
+      throw new Error("No response text from Gemini API.");
+    }
+    return { data: JSON.parse(response.text.trim()), quota };
+  } catch (error) {
+    aiQuota.refundUser(uid);
+    throw aiQuota.noteUpstreamLimit(error) ?? error;
+  }
+}
+
+/** Sends an AI failure to the client. Details stay in the server log. */
+function sendAiError(res: Response, error: unknown, fallback: string) {
+  if (error instanceof AiLimitError) {
+    return res.status(429).set("Retry-After", String(error.retryAfterSeconds)).json({ error: error.message });
+  }
+  // Upstream errors can reveal configuration
+  console.error("Gemini error:", error);
+  res.status(500).json({ error: fallback });
+}
+
+/**
+ * Current store prices and their history.
+ * 
+ * @route GET /api/prices
+ * @whereUsed
+ * - Frontend: `src/components/PriceHistoryGraph.tsx`
+ */
+app.get("/api/prices", ipLimiter, async (req, res) => {
+  const prices = await getLivePrices();
+  if (!prices) {
+    return res.status(503).json({ error: "Live prices are not available right now. Please try again later." });
+  }
+  res.set("Cache-Control", "public, max-age=600").json(prices);
+});
+
+const MAX_BUDGET_PHP = 10_000_000;
+const MAX_PREFERENCES_LENGTH = 1000;
+const MAX_LABEL_LENGTH = 100;
+const PC_CATEGORIES = ["cpu", "motherboard", "gpu", "ram", "storage", "case", "psu", "cooler"];
+const ACCESSORY_CATEGORIES = ["mouse", "keyboard", "headset", "mousepad", "mic", "monitor", "controller", "speakers"];
+
+function isValidBudget(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= MAX_BUDGET_PHP;
+}
+
+/** True when an optional text field is absent or a string within the length limit. */
+function isOptionalText(value: unknown, maxLength: number): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value.length <= maxLength);
+}
 
 /**
  * AI Gaming Accessory Recommendation Endpoint.
- * Uses Gemini 3.6 Flash with the "SariSariGamerPH" persona to generate a budget-constrained,
+ * Uses Gemini with the "SariSariGamerPH" persona to generate a budget-constrained,
  * localized accessory loadout (mouse, keyboard, headset, etc.) in structured JSON format with Taglish advice.
  * 
  * @route POST /api/gemini/suggest-accessories
@@ -134,30 +267,39 @@ app.post("/api/gemini/suggest-accessories", async (req, res) => {
   try {
     const { budget, preferences, requiredCategories, playstyle } = req.body;
 
-    if (!budget || typeof budget !== 'number' || budget <= 0) {
+    if (!isValidBudget(budget)) {
       return res.status(400).json({ error: "Please enter a valid gaming accessory budget in PHP." });
     }
-
-    const ai = getGeminiClient();
+    if (!isOptionalText(preferences, MAX_PREFERENCES_LENGTH) || !isOptionalText(playstyle, MAX_LABEL_LENGTH)) {
+      return res.status(400).json({ error: `Please keep your preferences under ${MAX_PREFERENCES_LENGTH} characters.` });
+    }
+    if (requiredCategories != null &&
+        !(Array.isArray(requiredCategories) &&
+          requiredCategories.length <= ACCESSORY_CATEGORIES.length &&
+          requiredCategories.every((category) => ACCESSORY_CATEGORIES.includes(category)))) {
+      return res.status(400).json({ error: "Please choose valid accessory categories." });
+    }
 
     const systemInstruction = `You are "SariSariGamerPH", an expert Filipino gaming rig & tech gear advisor.
 Your goal is to suggest the perfect set of gaming accessories (mice, keyboards, headsets, mousepads, standalone mics, screens, controller, speakers) that fit strictly within the user's budget in Philippine Peso (PHP).
-Provide highly realistic local pricing in PHP (street prices, not SRP list prices) and use local community favorites like Rakk, Tecware, Fantech, Royal Kludge, VXE, Ajazz, Fifine, and mainstream brands like Razer, Logitech, SteelSeries.
+Use the live store prices you are given. Where there are none, estimate realistic current street prices in PHP and use local community favorites like Rakk, Tecware, Fantech, Royal Kludge, VXE, Ajazz, Fifine, and mainstream brands like Razer, Logitech, SteelSeries.
 You must speak in a warm, fun, and highly engaging Taglish (mixed Tagalog and English) using popular Philippine slang (e.g., "Solid 'to bossing!", "pampaswerte sa rank", "swak na swak sa budget", "walang bulsa mabubutas"). Keep your explanations useful, helpful, and highly authentic!
-Ensure that the sum of the prices of all recommended items is strictly LESS than or EQUAL to the budget: ${budget} PHP.
-For each recommended accessory, generate search links for local e-commerce stores: Shopee, Lazada, and Datablitz.`;
+Ensure that the sum of the prices of all recommended items is strictly LESS than or EQUAL to the budget: ${budget} PHP.`;
+
+    const categories: string[] = requiredCategories?.length > 0 ? requiredCategories : ["mouse", "keyboard", "headset", "mousepad"];
+    const prices = await getLivePrices();
+    const offers = selectOffers(prices, categories, budget);
 
     const prompt = `Recommend a custom gaming accessory setup for a budget of ₱${budget} PHP.
 Playstyle / Focus: ${playstyle || 'Balanced'}
 Custom user preferences: ${preferences || 'No specific preferences, just give the best value gear.'}
-Categories required: ${requiredCategories && requiredCategories.length > 0 ? requiredCategories.join(', ') : 'mouse, keyboard, headset, mousepad'}
+Categories required: ${categories.join(', ')}
 
-Provide your response in a structured JSON format following the schema. Keep the item specifications, names, and pricing accurate to actual retail trends in Gilmore, EasyPC, Datablitz, and popular online shops in the Philippines.`;
+${describeOffers(offers, categories)}
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
+Provide your response in a structured JSON format following the schema.`;
+
+    const { data, quota } = await generateJson(res.locals.uid, prompt, {
         systemInstruction,
         responseMimeType: "application/json",
         responseSchema: {
@@ -183,6 +325,10 @@ Provide your response in a structured JSON format following the schema. Keep the
                 type: Type.OBJECT,
                 required: ["category", "name", "brand", "pricePhp", "description"],
                 properties: {
+                  productId: {
+                    type: Type.STRING,
+                    description: "The exact productId from the live store prices, or empty if there is none"
+                  },
                   category: {
                     type: Type.STRING,
                     description: "Category of the accessory: mouse, keyboard, headset, mousepad, mic, monitor, controller, speakers"
@@ -208,44 +354,41 @@ Provide your response in a structured JSON format following the schema. Keep the
             }
           }
         }
-      }
     });
 
-    const text = response.text;
-    if (!text) {
-      throw new Error("No response text from Gemini API.");
+    if (!Array.isArray(data.items)) {
+      throw new Error("Gemini returned no items.");
     }
 
-    const data = JSON.parse(text.trim());
+    // Use the store's own prices and links wherever the AI picked a listed product
+    data.items = data.items.map((raw: any) => {
+      const item = applyLivePrice(raw, offers, prices?.store ?? "");
+      const query = `${item.brand} ${item.name}`;
+      return {
+        ...item,
+        storeSearchLinks: [
+          { storeName: 'Shopee', url: generateStoreSearchUrl('Shopee', query) },
+          { storeName: 'Lazada', url: generateStoreSearchUrl('Lazada', query) },
+          { storeName: 'Datablitz', url: generateStoreSearchUrl('Datablitz', query) }
+        ]
+      };
+    });
 
-    // Inject actual store search links based on recommended item names
-    if (data.items && Array.isArray(data.items)) {
-      data.items = data.items.map((item: any) => {
-        const query = `${item.brand} ${item.name}`;
-        return {
-          ...item,
-          storeSearchLinks: [
-            { storeName: 'Shopee', url: generateStoreSearchUrl('Shopee', query) },
-            { storeName: 'Lazada', url: generateStoreSearchUrl('Lazada', query) },
-            { storeName: 'Datablitz', url: generateStoreSearchUrl('Datablitz', query) }
-          ]
-        };
-      });
-    }
+    // Never trust the AI's arithmetic
+    data.totalCostPhp = data.items.reduce((sum: number, item: any) => sum + item.pricePhp, 0);
+    data.isOverBudget = data.totalCostPhp > budget;
+    data.pricesUpdatedAt = prices?.updatedAt ?? null;
+    data.quota = quota;
 
     res.json(data);
-  } catch (error: any) {
-    console.error("Gemini suggestion error:", error);
-    res.status(500).json({ 
-      error: error.message || "Something went wrong while fetching custom suggestions.",
-      isApiKeyMissing: !process.env.GEMINI_API_KEY
-    });
+  } catch (error) {
+    sendAiError(res, error, "Something went wrong while fetching custom suggestions. Please try again later.");
   }
 });
 
 /**
  * AI Custom PC Build Generator Endpoint.
- * Uses Gemini 3.6 Flash to select and validate a complete set of PC components
+ * Uses Gemini to select and validate a complete set of PC components
  * (CPU, Motherboard, GPU, RAM, Storage, Case, PSU, Cooler) based on budget and target resolution,
  * returning realistic Philippine market prices, performance estimates, and Taglish rationale.
  * 
@@ -261,29 +404,32 @@ app.post("/api/gemini/build-pc", async (req, res) => {
   try {
     const { budget, preferences, resolution } = req.body;
 
-    if (!budget || typeof budget !== 'number' || budget <= 0) {
+    if (!isValidBudget(budget)) {
       return res.status(400).json({ error: "Please enter a valid PC build budget in PHP." });
     }
-
-    const ai = getGeminiClient();
+    if (!isOptionalText(preferences, MAX_PREFERENCES_LENGTH) || !isOptionalText(resolution, MAX_LABEL_LENGTH)) {
+      return res.status(400).json({ error: `Please keep your preferences under ${MAX_PREFERENCES_LENGTH} characters.` });
+    }
 
     const systemInstruction = `You are "SariSariGamerPH", an expert Filipino PC Builder & tech advisor.
 Your goal is to suggest the perfect PC build (parts: CPU, Motherboard, GPU, RAM, Storage, Case, PSU, Cooler) that fits strictly within the user's budget in Philippine Peso (PHP).
-Provide highly realistic local pricing in PHP (street prices, not SRP list prices) and use local community favorites in the Philippines (e.g., Dynaquest, EasyPC, Datablitz pricing).
+Use the live store prices you are given. Where there are none, estimate realistic current street prices in PHP and use local community favorites in the Philippines (e.g., Dynaquest, EasyPC, Datablitz pricing).
 You must speak in a warm, fun, and highly engaging Taglish (mixed Tagalog and English) using popular Philippine slang (e.g., "Solid 'to bossing!", "pampaswerte sa rank", "swak na swak sa budget"). Keep your explanations useful, helpful, and highly authentic!
 Ensure that the sum of the prices of all recommended parts is strictly LESS than or EQUAL to the budget: ${budget} PHP.
-For each recommended part, generate search links for local e-commerce stores: Shopee, Lazada, and EasyPC.`;
+If the budget cannot cover every part at current prices, leave out the separate GPU (choose a CPU with integrated graphics) and/or the cooler, and say so honestly in the rationale. Never invent lower prices to fit the budget.`;
+
+    const prices = await getLivePrices();
+    const offers = selectOffers(prices, PC_CATEGORIES, budget);
 
     const prompt = `Recommend a custom PC build for a budget of ₱${budget} PHP.
 Target Resolution / Focus: ${resolution || '1080p'}
 Custom user preferences: ${preferences || 'No specific preferences, just give the best value build.'}
 
-Provide your response in a structured JSON format following the schema. Keep the item specifications, names, and pricing accurate to actual retail trends in Gilmore, EasyPC, Datablitz, and popular online shops in the Philippines.`;
+${describeOffers(offers, PC_CATEGORIES)}
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
+Provide your response in a structured JSON format following the schema.`;
+
+    const { data, quota } = await generateJson(res.locals.uid, prompt, {
         systemInstruction,
         responseMimeType: "application/json",
         responseSchema: {
@@ -313,6 +459,10 @@ Provide your response in a structured JSON format following the schema. Keep the
                 type: Type.OBJECT,
                 required: ["category", "name", "brand", "pricePhp", "description"],
                 properties: {
+                  productId: {
+                    type: Type.STRING,
+                    description: "The exact productId from the live store prices, or empty if there is none"
+                  },
                   category: {
                     type: Type.STRING,
                     description: "Category of the part: cpu, motherboard, gpu, ram, storage, case, psu, cooler"
@@ -338,37 +488,35 @@ Provide your response in a structured JSON format following the schema. Keep the
             }
           }
         }
-      }
     });
 
-    const text = response.text;
-    if (!text) {
-      throw new Error("No response text from Gemini API.");
+    if (!Array.isArray(data.parts)) {
+      throw new Error("Gemini returned no parts.");
     }
-    const data = JSON.parse(text.trim());
 
-    // Inject actual store search links based on recommended item names
-    if (data.parts && Array.isArray(data.parts)) {
-      data.parts = data.parts.map((part: any) => {
-        const query = `${part.brand} ${part.name}`;
-        return {
-          ...part,
-          storeSearchLinks: [
-            { storeName: 'Shopee', url: generateStoreSearchUrl('Shopee', query) },
-            { storeName: 'Lazada', url: generateStoreSearchUrl('Lazada', query) },
-            { storeName: 'EasyPC', url: generateStoreSearchUrl('EasyPC', query) }
-          ]
-        };
-      });
-    }
+    // Use the store's own prices and links wherever the AI picked a listed product
+    data.parts = data.parts.map((raw: any) => {
+      const part = applyLivePrice(raw, offers, prices?.store ?? "");
+      const query = `${part.brand} ${part.name}`;
+      return {
+        ...part,
+        storeSearchLinks: [
+          { storeName: 'Shopee', url: generateStoreSearchUrl('Shopee', query) },
+          { storeName: 'Lazada', url: generateStoreSearchUrl('Lazada', query) },
+          { storeName: 'EasyPC', url: generateStoreSearchUrl('EasyPC', query) }
+        ]
+      };
+    });
+
+    // Never trust the AI's arithmetic
+    data.totalCostPhp = data.parts.reduce((sum: number, part: any) => sum + part.pricePhp, 0);
+    data.isOverBudget = data.totalCostPhp > budget;
+    data.pricesUpdatedAt = prices?.updatedAt ?? null;
+    data.quota = quota;
 
     res.json(data);
-  } catch (error: any) {
-    console.error("Gemini PC build error:", error);
-    res.status(500).json({ 
-      error: error.message || "Something went wrong while fetching custom PC build suggestions.",
-      isApiKeyMissing: !process.env.GEMINI_API_KEY
-    });
+  } catch (error) {
+    sendAiError(res, error, "Something went wrong while fetching custom PC build suggestions. Please try again later.");
   }
 });
 

@@ -1,0 +1,51 @@
+# Collects live store prices every 6 hours and saves them on the "price-data" branch, so the
+# main branch stays clean and the site is not redeployed for every price change.
+name: Update prices
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-prices
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Open the price-data branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin price-data; then
+            git fetch --depth=1 origin price-data
+            git worktree add data -B price-data FETCH_HEAD
+          else
+            git worktree add --detach data
+            cd data
+            git checkout --orphan price-data
+            git rm -rfq .
+          fi
+
+      - name: Collect prices
+        run: node scripts/update-prices.mjs data/prices.json
+
+      - name: Save prices
+        working-directory: data
+        run: |
+          # This branch holds data only: stop Vercel from trying to deploy it
+          echo '{"git":{"deploymentEnabled":false}}' > vercel.json
+          git add prices.json vercel.json
+          git commit -m "Update prices"
+          git push origin price-data
